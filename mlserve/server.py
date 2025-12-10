@@ -1,8 +1,8 @@
 """
 MLServe - High-performance model serving with batching and caching.
 
-FastAPI server that orchestrates the batcher, cache, and model to provide
-efficient inference with automatic batching and response caching.
+FastAPI server that orchestrates batcher, cache, and model for efficient
+inference with automatic batching and response caching.
 """
 
 from fastapi import FastAPI, HTTPException, Response
@@ -13,6 +13,7 @@ import time
 import numpy as np
 import logging
 from contextlib import asynccontextmanager
+import os
 
 from .batcher import DynamicBatcher
 from .cache import ResponseCache
@@ -25,7 +26,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Global components (initialized at startup)
+# Global components
 batcher: Optional[DynamicBatcher] = None
 cache: Optional[ResponseCache] = None
 model: Optional[ONNXModel] = None
@@ -39,6 +40,7 @@ async def lifespan(app: FastAPI):
     
     global batcher, cache, model, batch_processor_task
     
+    # Initialize components
     batcher = DynamicBatcher(
         batch_window_ms=50,
         max_batch_size=32,
@@ -50,15 +52,32 @@ async def lifespan(app: FastAPI):
         ttl=3600
     )
     
-    model = ONNXModel("resnet50.onnx")
+    # Choose model based on availability (prefer MobileNetV2 for dynamic batching)
+    model_path = None
+    if os.path.exists("mobilenetv2.onnx"):
+        model_path = "mobilenetv2.onnx"
+        logger.info("Using MobileNetV2 (dynamic batching enabled)")
+    elif os.path.exists("resnet50.onnx"):
+        model_path = "resnet50.onnx"
+        logger.info("Using ResNet50 (fixed batch size)")
+    else:
+        raise FileNotFoundError(
+            "No model found. Please download a model:\n"
+            "  MobileNetV2 (recommended): python3 -c \"from mlserve.model import download_mobilenetv2; download_mobilenetv2()\"\n"
+            "  ResNet50: python3 -c \"from mlserve.model import download_resnet50; download_resnet50()\""
+        )
     
+    model = ONNXModel(model_path)
+    
+    # Start batch processor
     batch_processor_task = asyncio.create_task(batch_processor())
     logger.info("Batch processor started")
     
-    logger.info("MLServe started successfully")
+    logger.info("✓ MLServe started successfully")
     
     yield
     
+    # Shutdown
     logger.info("Shutting down MLServe...")
     if batch_processor_task:
         batch_processor_task.cancel()
@@ -78,7 +97,7 @@ app = FastAPI(
 
 
 class PredictRequest(BaseModel):
-    """Inference request for ResNet50: flattened [3, 224, 224] = 150528 values"""
+    """Inference request: flattened [3, 224, 224] = 150528 values"""
     input_data: List[float] = Field(..., description="Flattened input tensor", min_items=1)
 
 
@@ -94,18 +113,19 @@ class StatsResponse(BaseModel):
     batcher: dict
     cache: dict
     redis: dict
+    model: dict
 
 
 @app.post("/predict", response_model=PredictResponse)
 async def predict(request: PredictRequest):
     """
-    Run model inference on input data.
+    Run model inference with intelligent caching and batching.
     
-    Requests are automatically batched with concurrent requests for improved
-    throughput. Results are cached to avoid redundant computation.
+    Cache hits return immediately (no batching delay).
+    Cache misses are batched for efficient inference.
     """
     start_time = time.time()
-    request_id = f"req_{int(time.time() * 1000)}"
+    request_id = f"req_{int(time.time() * 1000000)}"
     
     metrics.active_requests.inc()
     
@@ -122,7 +142,7 @@ async def predict(request: PredictRequest):
         
         input_array = input_array.reshape(3, 224, 224)
         
-        # Check cache first
+        # Check cache FIRST - return immediately if hit (no batching delay!)
         cached_result = cache.get(input_array)
         
         if cached_result is not None:
@@ -132,8 +152,9 @@ async def predict(request: PredictRequest):
             latency = (time.time() - start_time) * 1000
             metrics.request_latency.observe(time.time() - start_time)
             
-            logger.info(f"{request_id}: Cache HIT (latency={latency:.1f}ms)")
+            logger.debug(f"{request_id}: Cache HIT (latency={latency:.1f}ms)")
             
+            # IMMEDIATE return - no batching delay!
             return PredictResponse(
                 predictions=cached_result.tolist(),
                 latency_ms=round(latency, 2),
@@ -143,12 +164,12 @@ async def predict(request: PredictRequest):
         # Cache miss - add to batch queue
         metrics.cache_misses.inc()
         
-        logger.debug(f"{request_id}: Cache MISS, adding to batch queue")
+        logger.debug(f"{request_id}: Cache MISS, batching request")
         
         # This blocks until batch is processed
         prediction = await batcher.add_request(input_array, request_id)
         
-        # Cache the result
+        # Cache for future requests
         cache.set(input_array, prediction)
         
         # Update metrics
@@ -159,7 +180,7 @@ async def predict(request: PredictRequest):
         cache_stats = cache.get_stats()
         metrics.update_cache_hit_rate(cache_stats['hits'], cache_stats['total'])
         
-        logger.info(f"{request_id}: Prediction complete (latency={latency:.1f}ms)")
+        logger.debug(f"{request_id}: Inference complete (latency={latency:.1f}ms)")
         
         return PredictResponse(
             predictions=prediction.tolist(),
@@ -171,7 +192,7 @@ async def predict(request: PredictRequest):
         raise
     except Exception as e:
         metrics.request_total.labels(status='error').inc()
-        logger.error(f"{request_id}: Prediction failed: {e}")
+        logger.error(f"{request_id}: Failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         metrics.active_requests.dec()
@@ -181,7 +202,8 @@ async def batch_processor():
     """
     Background task that processes batches of requests.
     
-    Continuously waits for batches, runs inference, and returns results.
+    For dynamic batch models: Processes N requests in one inference call.
+    For fixed batch models: Processes requests sequentially.
     """
     logger.info("Batch processor started")
     
@@ -194,6 +216,7 @@ async def batch_processor():
             
             inputs = [req.input_data for req in batch_requests]
             
+            # Record metrics
             metrics.batch_size.observe(batch_size)
             metrics.pending_batch_requests.set(len(batcher.pending_requests))
             
@@ -205,8 +228,9 @@ async def batch_processor():
                 metrics.inference_latency.observe(inference_time)
                 
                 logger.debug(
-                    f"Batch inference complete: size={batch_size}, "
-                    f"time={inference_time*1000:.1f}ms"
+                    f"Batch complete: size={batch_size}, "
+                    f"time={inference_time*1000:.1f}ms "
+                    f"({inference_time*1000/batch_size:.1f}ms per input)"
                 )
                 
             except Exception as e:
@@ -216,7 +240,7 @@ async def batch_processor():
                         req.future.set_exception(e)
                 continue
             
-            # Return results to individual requests
+            # Return results
             for req, pred in zip(batch_requests, predictions):
                 if not req.future.done():
                     req.future.set_result(pred)
@@ -236,7 +260,8 @@ async def health():
         "status": "healthy",
         "model_loaded": model is not None,
         "cache_connected": cache is not None,
-        "batcher_active": batcher is not None
+        "batcher_active": batcher is not None,
+        "model_info": model.get_model_info() if model else {}
     }
 
 
@@ -246,7 +271,8 @@ async def stats():
     return StatsResponse(
         batcher=batcher.get_stats() if batcher else {},
         cache=cache.get_stats() if cache else {},
-        redis=cache.get_info() if cache else {}
+        redis=cache.get_info() if cache else {},
+        model=model.get_model_info() if model else {}
     )
 
 
